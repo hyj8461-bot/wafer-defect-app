@@ -6,6 +6,7 @@ app.py - 웨이퍼맵 불량 패턴 분류 Streamlit 앱 (03_app.py의 Streamlit
 """
 import inspect
 import os
+import threading
 from datetime import datetime
 from html import escape as esc
 from io import BytesIO
@@ -107,6 +108,62 @@ def predict(arr: np.ndarray) -> np.ndarray:
     x = wafer_array_to_tensor(arr).to(device)
     with torch.no_grad():
         return torch.softmax(model(x), dim=1)[0].cpu().numpy()
+
+
+# ------------------------------------------------------------------
+# Grad-CAM (마지막 conv_block인 block4, 8x8 feature map 기준)
+# ------------------------------------------------------------------
+_CAM_LOCK = threading.Lock()  # 캐시된 모델을 여러 접속자가 동시에 쓸 때 hook이 꼬이지 않게
+
+
+def compute_gradcam(arr: np.ndarray, class_idx: int) -> np.ndarray:
+    """class_idx 패턴에 대한 Grad-CAM. (IMG_SIZE, IMG_SIZE) 0~1 배열을 돌려준다."""
+    model, device = load_model()
+    x = wafer_array_to_tensor(arr).to(device)
+    store = {}
+
+    def fwd_hook(module, inp, out):
+        store["act"] = out.detach()
+        out.register_hook(lambda g: store.__setitem__("grad", g.detach()))
+
+    with _CAM_LOCK:
+        handle = model.block4.register_forward_hook(fwd_hook)
+        try:
+            model.zero_grad(set_to_none=True)
+            with torch.enable_grad():
+                logits = model(x)
+                logits[0, class_idx].backward()
+        finally:
+            handle.remove()
+            model.zero_grad(set_to_none=True)
+
+    weights = store["grad"].mean(dim=(2, 3), keepdim=True)          # 채널별 중요도
+    cam = F.relu((weights * store["act"]).sum(1, keepdim=True))      # 가중합 + ReLU
+    cam = F.interpolate(cam, size=(IMG_SIZE, IMG_SIZE), mode="bilinear", align_corners=False)[0, 0]
+    cam = cam.cpu().numpy()
+    cam[arr == 0] = 0.0                                              # 웨이퍼 바깥은 의미 없으므로 제외
+    peak = cam.max()
+    return cam / peak if peak > 0 else cam
+
+
+def _jet(v: np.ndarray) -> np.ndarray:
+    v = np.clip(v, 0, 1)
+    r = np.clip(1.5 - np.abs(4 * v - 3), 0, 1)
+    g = np.clip(1.5 - np.abs(4 * v - 2), 0, 1)
+    b = np.clip(1.5 - np.abs(4 * v - 1), 0, 1)
+    return np.stack([r, g, b], -1)
+
+
+def gradcam_overlay(arr: np.ndarray, cam: np.ndarray, size: int = 384, alpha: float = 0.55) -> Image.Image:
+    """전처리 웨이퍼맵 위에 Grad-CAM 히트맵을 겹친 이미지 (웨이퍼 바깥은 그대로)."""
+    k = size // IMG_SIZE
+    base = wafer_array_to_display(arr).astype(np.float32) / 255
+    base = np.repeat(np.repeat(base, k, 0), k, 1)
+    inside = np.repeat(np.repeat(arr > 0, k, 0), k, 1)[..., None]
+    cam_big = np.asarray(Image.fromarray((cam * 255).astype(np.uint8)).resize((size, size), Image.BILINEAR),
+                         dtype=np.float32) / 255
+    out = np.where(inside, (1 - alpha) * base + alpha * _jet(cam_big), base)
+    return Image.fromarray((out * 255).astype(np.uint8))
 
 
 # ------------------------------------------------------------------
@@ -353,7 +410,7 @@ def find_korean_font():
     return None
 
 
-def build_pdf(orig, arr, probs, top, normal, defect, total, zones, summary) -> bytes:
+def build_pdf(orig, arr, probs, top, normal, defect, total, zones, summary, cam_img=None) -> bytes:
     """분석 결과를 PDF 보고서(bytes)로 만든다. reportlab 필요."""
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
@@ -448,11 +505,22 @@ def build_pdf(orig, arr, probs, top, normal, defect, total, zones, summary) -> b
         [str(r + 1), CLASSES[i], f"{probs[i] * 100:.1f}"] for r, i in enumerate(order[:5])]
     story += [table(top5, [20 * mm, 45 * mm, 30 * mm]), Spacer(1, 3), Paragraph("표 1. 상위 5개 예측 패턴", small)]
 
+    # 3. Grad-CAM
+    if cam_img is not None:
+        story.append(KeepTogether([
+            Paragraph("3. 판단 근거 (Grad-CAM)", h2),
+            Paragraph(f"모델이 <b>{escape(CLASSES[top])}</b>로 판단할 때 주목한 영역입니다. "
+                      "빨간색일수록 해당 패턴 판단에 크게 기여한 부분입니다.", body),
+            Spacer(1, 4),
+            img_flowable(cam_img, 62 * mm, 62 * mm),
+            Paragraph(f"그림 4. Grad-CAM ({escape(CLASSES[top])} 기준, 상대적 중요도)", small),
+        ]))
+
     # 3. 수율 분석
     if total > 0:
         yield_pct = normal / total * 100
         sec3 = [
-            Paragraph("3. 불량 분포 및 수율", h2),
+            Paragraph("4. 불량 분포 및 수율", h2),
             Paragraph(f"정상 die {normal}개 / 불량 die {defect}개 / 전체 {total}개 · "
                       f"웨이퍼 수율 {yield_pct:.1f}% ({yield_grade(yield_pct)})", body),
             Spacer(1, 4),
@@ -466,7 +534,7 @@ def build_pdf(orig, arr, probs, top, normal, defect, total, zones, summary) -> b
                  Paragraph("표 2. 영역별 수율 (웨이퍼 중심~가장자리를 반지름 기준 3등분)", small)]
         story.append(KeepTogether(sec3))
         if summary:
-            sec4 = [Paragraph("4. 분석 요약", h2)]
+            sec4 = [Paragraph("5. 분석 요약", h2)]
             sec4 += [Paragraph(escape(t), body, bulletText="•") for t in summary]
             story.append(KeepTogether(sec4))
 
@@ -494,19 +562,26 @@ if file is not None:
 
     zones_all = zone_yield(arr) if total else []
     summary_all = build_summary(normal / total * 100, defect, zones_all, CLASSES[top]) if total else []
+    try:
+        cam_top = compute_gradcam(arr, top)
+        cam_img_top = gradcam_overlay(arr, cam_top)
+    except Exception as e:
+        cam_top, cam_img_top = None, None
+        st.sidebar.warning(f"Grad-CAM 계산 중 오류가 났어요: {e}")
     st.sidebar.markdown("---")
     st.sidebar.markdown("**보고서**")
     try:
         st.sidebar.download_button(
             "PDF 보고서 다운로드",
-            data=build_pdf(orig, arr, probs, top, normal, defect, total, zones_all, summary_all),
+            data=build_pdf(orig, arr, probs, top, normal, defect, total, zones_all, summary_all,
+                          cam_img_top),
             file_name="wafer_report.pdf", mime="application/pdf")
     except ImportError:
         st.sidebar.caption("PDF 기능을 쓰려면 `python -m pip install reportlab` 후 다시 실행하세요.")
     except Exception as e:
         st.sidebar.warning(f"PDF 생성 중 오류가 났어요: {e}")
 
-tab1, tab2, tab_y, tab3 = st.tabs(["분류 결과", "불량 분포", "수율 분석", "모델 정보"])
+tab1, tab_cam, tab_dy, tab3 = st.tabs(["분류 결과", "Grad-CAM", "불량 분포 · 수율", "모델 정보"])
 
 # ---------------- 탭 1: 분류 결과 ----------------
 with tab1:
@@ -580,26 +655,54 @@ with tab1:
             }))
             cap("표 1. 상위 5개 예측 패턴")
 
-# ---------------- 탭 2: 불량 분포 ----------------
-with tab2:
+# ---------------- 탭 2: Grad-CAM ----------------
+with tab_cam:
     if file is None:
         st.info("왼쪽 사이드바에서 웨이퍼맵 이미지를 업로드하세요.")
+    elif cam_top is None:
+        st.warning("Grad-CAM을 계산하지 못했습니다. 사이드바의 오류 메시지를 확인해 주세요.")
     else:
-        section("03", "불량 분포 분석")
-        stat_card([(normal, "정상 die", False), (defect, "불량 die", True),
-                   (f"{ratio:.1f}%", "불량 비율", True)], label="Die Count")
-        cap("64×64로 줄인 이미지 기준의 근사값이며, 실제 die 개수와는 다를 수 있습니다.")
+        section("03", "Grad-CAM · 모델의 판단 근거")
+        target = st.selectbox("근거를 확인할 패턴", CLASSES, index=top,
+                              help="기본값은 모델이 예측한 패턴입니다. 다른 패턴을 고르면 그 패턴이라고 판단할 만한 영역을 보여줍니다.")
+        t_idx = CLASSES.index(target)
+        cam = cam_top if t_idx == top else compute_gradcam(arr, t_idx)
+        if t_idx != top:
+            st.markdown(f'<div class="note-card"><b>참고</b> · 모델의 예측은 {esc(CLASSES[top])}이고, '
+                        f'지금은 {esc(target)}({probs[t_idx] * 100:.1f}%) 기준으로 본 결과입니다.</div>',
+                        unsafe_allow_html=True)
 
-        d1, d2 = st.columns(2, gap="large")
-        with d1:
-            st.bar_chart(pd.Series((arr == 2).sum(axis=1), name="불량 수"), color=CORAL)
-            cap("그림 4. 행(row)별 불량 die 수")
-        with d2:
-            st.bar_chart(pd.Series((arr == 2).sum(axis=0), name="불량 수"), color=CORAL)
-            cap("그림 5. 열(column)별 불량 die 수")
+        g1, g2 = st.columns(2, gap="large")
+        with g1:
+            prep_cam = Image.fromarray(wafer_array_to_display(arr)).resize((384, 384), Image.NEAREST)
+            st.image(prep_cam, width=300)
+            cap("그림 4. 전처리된 웨이퍼맵")
+        with g2:
+            st.image(gradcam_overlay(arr, cam), width=300)
+            cap(f"그림 5. Grad-CAM ({target} 기준)")
+            st.markdown(
+                '<div style="width:300px"><div style="height:10px;border-radius:5px;'
+                'background:linear-gradient(90deg,#00007f,#0000ff,#00ffff,#ffff00,#ff0000,#7f0000)"></div>'
+                '<div style="display:flex;justify-content:space-between;font-size:0.78rem;color:#8A96A3">'
+                '<span>영향 낮음</span><span>영향 높음</span></div></div>', unsafe_allow_html=True)
 
-# ---------------- 탭 3: 수율 분석 ----------------
-with tab_y:
+        wafer_px = int((arr > 0).sum())
+        hot = (cam >= 0.5) & (arr > 0)
+        n_hot = int(hot.sum())
+        hot_defect = float((arr[hot] == 2).mean() * 100) if n_hot else 0.0
+        stat_card([(f"{n_hot / max(wafer_px, 1) * 100:.0f}%", "주목 영역(0.5 이상)이 웨이퍼에서 차지하는 비율", False),
+                   (f"{hot_defect:.0f}%", "주목 영역 중 불량 die 비율", False)], label="Attention")
+        cap("Grad-CAM 값은 이미지마다 최댓값을 1로 맞춘 상대적 중요도이고, 8×8 feature map을 늘려서 그린 것이라 경계가 흐릿합니다.")
+
+        st.markdown("**해석 방법**")
+        check_list([
+            "빨간 영역이 예측 패턴의 위치와 맞으면 (예: Edge-Ring이면 가장자리) 모델이 올바른 근거로 판단한 것입니다.",
+            "빨간 영역이 불량 die가 아닌 엉뚱한 곳에 있으면, 배경이나 전처리 영향을 받았을 수 있으니 주의해서 보세요.",
+            "확률 차이가 작은 패턴 쌍은 위에서 패턴을 바꿔 가며 비교하면 모델이 무엇 때문에 헷갈렸는지 볼 수 있습니다.",
+        ])
+
+# ---------------- 탭 3: 불량 분포 · 수율 ----------------
+with tab_dy:
     if file is None:
         st.info("왼쪽 사이드바에서 웨이퍼맵 이미지를 업로드하세요.")
     elif total == 0:
@@ -607,13 +710,23 @@ with tab_y:
     else:
         yield_pct = normal / total * 100
         grade = yield_grade(yield_pct)
-        section("04", "수율 분석")
+        section("04", "불량 분포 · 수율 분석")
         stat_card([(f"{yield_pct:.1f}%", "웨이퍼 수율", False),
-                   (f"{normal} / {total}", "정상 / 전체 die", False),
-                   (grade, "수율 판정", grade == "불량")], label="Wafer Yield")
+                   (grade, "수율 판정", grade == "불량"),
+                   (normal, "정상 die", False),
+                   (defect, "불량 die", True),
+                   (f"{ratio:.1f}%", "불량 비율", True)], label="Wafer Yield")
         cap("수율 = 정상 die ÷ (정상 die + 불량 die) × 100. "
             f"판정 기준(예시): {YIELD_GOOD:.0f}% 이상 양호, {YIELD_WARN:.0f}% 이상 주의, 미만 불량. "
-            "64×64로 줄인 이미지 기준의 근사값입니다.")
+            "64×64로 줄인 이미지 기준의 근사값이며, 실제 die 개수와는 다를 수 있습니다.")
+
+        d1, d2 = st.columns(2, gap="large")
+        with d1:
+            st.bar_chart(pd.Series((arr == 2).sum(axis=1), name="불량 수"), color=CORAL)
+            cap("그림 6. 행(row)별 불량 die 수")
+        with d2:
+            st.bar_chart(pd.Series((arr == 2).sum(axis=0), name="불량 수"), color=CORAL)
+            cap("그림 7. 열(column)별 불량 die 수")
 
         zones = zone_yield(arr)
         zdf = pd.DataFrame(zones)
@@ -645,7 +758,7 @@ with tab_y:
                     text=alt.Text("수율(%):Q", format=".1f")
                 )
                 st.altair_chart(style_chart((zbars + zlabels).properties(height=260)))
-                cap("그림 6. 영역별 수율")
+                cap("그림 8. 영역별 수율")
 
         if worst is not None:
             st.markdown("**분석 요약**")
@@ -664,8 +777,8 @@ with tab3:
     html_table(f1, hl=len(f1) - 1)
     cap("표 3. 클래스별 F1 (가장 낮은 패턴 강조 · Near-full은 테스트 샘플 22장으로 수가 적음)")
 
-    for name, title in [("confusion_matrix.png", "그림 7. 혼동 행렬"),
-                        ("training_curves.png", "그림 8. 학습 곡선")]:
+    for name, title in [("confusion_matrix.png", "그림 9. 혼동 행렬"),
+                        ("training_curves.png", "그림 10. 학습 곡선")]:
         if os.path.exists(name):
             st.image(name, caption=title)
         else:
